@@ -1,5 +1,7 @@
 package core
 
+import "sync/atomic"
+
 // The IR is a tree of instructions: every runtime dispatches on Op as an
 // integer and reads typed operands. docs/ir.md is the contract; this file is
 // the Go shape of it. One struct for every opcode keeps the layout identical
@@ -61,6 +63,8 @@ type Instr struct {
 	Args    []*Instr
 	Clauses []Clause
 	Fn      builtinFunc
+	fast    fastOp                   // how an OpCallB of a standard builtin may skip the generic call
+	code    atomic.Pointer[bodyCode] // an OpFn's body as closures, made on its first call in a watched run (tcomp.go)
 	// pos is 1 + the byte offset in the source of the node the instruction
 	// came from, 0 when it came from no source (a tree built by hand).
 	pos int32

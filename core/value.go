@@ -27,6 +27,7 @@ type Func struct {
 	builtin builtinFunc
 	name    string
 	bc      *bcFunc // a function of a unit of bytecode
+	src     *Instr  // the fn instruction that made it, whose body code it runs (tcomp.go)
 }
 
 type Value struct {

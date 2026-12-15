@@ -91,6 +91,8 @@ func (u *Unit) Run(ctx context.Context, entry string, globals map[string]Value, 
 		defer cancel()
 	}
 	ev := newEvaluator(runCtx, cfg, root, e.builtins)
+	ev.watchFrom(ctx)
+	defer ev.stopWatching()
 	if cfg.Steps != nil {
 		defer func() { *cfg.Steps = ev.steps }()
 	}
@@ -195,7 +197,16 @@ func (ev *evaluator) vmLoop(base bcAct) (Value, error) {
 	ev.bc.calls = append(ev.bc.calls, base)
 	var out Value
 	for len(ev.bc.calls) > root {
-		err := ev.vmStep(&ev.bc.calls[len(ev.bc.calls)-1], &out)
+		done, err := ev.vmFast(root, &out)
+		if err != nil {
+			ev.vmWhere(&ev.bc.calls[len(ev.bc.calls)-1], err)
+			ev.bc.calls = ev.bc.calls[:root]
+			return Value{}, err
+		}
+		if done {
+			break
+		}
+		err = ev.vmStep(&ev.bc.calls[len(ev.bc.calls)-1], &out)
 		if err != nil {
 			ev.vmWhere(&ev.bc.calls[len(ev.bc.calls)-1], err)
 			ev.bc.calls = ev.bc.calls[:root]
@@ -488,11 +499,38 @@ func (ev *evaluator) vmCallB(a *bcAct, argc, end int) error {
 		}
 		return ev.vmInvoke(a, fnv, argc, argc)
 	}
+	return ev.vmCallImport(a, imp, argc)
+}
+
+// vmCallImport calls imp, a builtin, with the argc values on top of the
+// stack, and leaves its value in their place.
+func (ev *evaluator) vmCallImport(a *bcAct, imp *bcImport, argc int) error {
 	top := len(ev.bc.stack)
-	args := append([]Value(nil), ev.bc.stack[top-argc:]...) // the builtin may keep them: list does
+	if imp.fast >= fastAdd && argc == 2 {
+		a, b := ev.bc.stack[top-2], ev.bc.stack[top-1]
+		v, ok := equalAtoms(imp.fast, a, b)
+		if a.Kind == KNumber && b.Kind == KNumber {
+			v, ok = numBinary(imp.fast, a.Num, b.Num)
+		}
+		if ok {
+			ev.bc.stack[top-2] = v
+			ev.bc.stack = ev.bc.stack[:top-1]
+			return nil
+		}
+	}
+	var args []Value
+	switch {
+	case imp.fast != fastNone && argc > 0:
+		// it keeps nothing of them: they stay on the stack, which a call
+		// back into the unit (map) only grows above them
+		args = ev.bc.stack[top-argc : top : top]
+	case imp.fast == fastNone:
+		args = append([]Value(nil), ev.bc.stack[top-argc:]...) // the builtin may keep them: list does
+	}
 	via := ev.bc.via
 	ev.bc.via = imp.name
 	v, err := imp.builtin(ev.ctx, ev, args)
+	ev.hostReturned()
 	ev.bc.via = via
 	if err != nil {
 		return wrapf(err, "in builtin %q", imp.name)

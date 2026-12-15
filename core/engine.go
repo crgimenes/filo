@@ -149,7 +149,7 @@ func (e *Engine) lower(ast Node) (*Instr, error) {
 }
 
 func (e *Engine) lowerSource(ast Node, source *sourceMap) (*Instr, error) {
-	compiled, err := compileSource(ast, e.builtins, e.symbols, source, e.builtinValue)
+	compiled, err := compileSource(ast, e.builtins, e.symbols, source, e.builtinValue, true)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +229,8 @@ func (e *Engine) run(ctx context.Context, ast Node, globals map[string]Value, cf
 	}
 
 	ev := newEvaluator(runCtx, cfg, root, e.builtins)
+	ev.watchFrom(ctx)
+	defer ev.stopWatching()
 	if cfg.Steps != nil {
 		defer func() { *cfg.Steps = ev.steps }()
 	}

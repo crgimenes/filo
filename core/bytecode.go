@@ -63,6 +63,7 @@ type bcImport struct {
 	name    string
 	builtin builtinFunc
 	sym     int
+	fast    fastOp // as an OpCallB's: the standard name is the standard builtin
 }
 
 type bcFunc struct {
@@ -73,6 +74,7 @@ type bcFunc struct {
 	nparams  int
 	nslots   int
 	maxstack int
+	dec      []bcDec // the fast loop's reading of the code, one per byte (vmfast.go)
 }
 
 type bcExport struct {
@@ -236,6 +238,7 @@ func (e *Engine) LoadUnit(data []byte) (*Unit, error) {
 			return nil, bcBad(s.what)
 		}
 	}
+	u.decodeFns()
 	return u, nil
 }
 
@@ -250,7 +253,7 @@ func (u *Unit) readImports(r *bcReader) bool {
 		if r.bad {
 			return false
 		}
-		imp := bcImport{name: name, builtin: u.eng.builtins[name]}
+		imp := bcImport{name: name, builtin: u.eng.builtins[name], fast: fastOps[name]}
 		if imp.builtin == nil {
 			imp.sym = u.eng.symbols.Resolve(name)
 		}

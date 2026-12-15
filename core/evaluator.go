@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"fmt"
+	"math"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +25,23 @@ type evaluator struct {
 	// first one recorded; 0 while nothing failed or where it is not known.
 	failedAt int32
 	bc       *bcRun // made on the first call into a unit
+	// args holds the arguments of the standard builtins being called, which
+	// keep none of them (callBorrowed)
+	args []Value
+	// halted, when watched, is set once the run's own context ends: the run
+	// made that context with its time limit, so the flag is the whole check
+	// (tick); a clock read and a channel poll on every step were the
+	// dearest part of one
+	halted atomic.Bool
+	// stepEnd is the step count below which a step needs no other look:
+	// 0 until the run watches, then the limit, or the most there are, and
+	// below any count once halted
+	stepEnd atomic.Int64
+	watched bool
+	watchAt int             // the step tick starts watching at; 0: never
+	unwatch func() bool     // stops the watch, once there is one
+	parent  context.Context // the context the run was given
+	spill   Value           // a numCode's value that is no number (tcomp.go)
 }
 
 func newEvaluator(ctx context.Context, cfg EvalConfig, global *GlobalEnv, builtins map[string]builtinFunc) *evaluator {
@@ -130,6 +149,10 @@ func (ev *evaluator) eval(in *Instr) (Value, error) {
 		v, err := ev.evalSignal(in.Args, "return")
 		return ev.at(in, v, err)
 	case OpCallB:
+		if in.fast != fastNone {
+			v, err := ev.callFast(in)
+			return ev.at(in, v, err)
+		}
 		v, err := ev.callBuiltin(in.Name, in.Fn, in.Args)
 		return ev.at(in, v, err)
 	case OpCall:
@@ -158,6 +181,9 @@ func wrapf(err error, format string, args ...any) error {
 }
 
 func wrapIn(ctx string, err error) error {
+	if err == nil {
+		return nil // inlined: every node that succeeds passes here
+	}
 	return wrapf(err, "in %s", ctx)
 }
 
@@ -167,6 +193,7 @@ func (ev *evaluator) callBuiltin(name string, fn builtinFunc, argInstrs []*Instr
 		return Value{}, wrapf(err, "while evaluating arguments for %q", name)
 	}
 	v, callErr := fn(ev.ctx, ev, args)
+	ev.hostReturned()
 	if callErr != nil {
 		return Value{}, wrapf(callErr, "in builtin %q", name)
 	}
@@ -184,14 +211,21 @@ func (ev *evaluator) evalCall(args []*Instr) (Value, error) {
 			return ev.callBuiltin(head.Name, builtin, args[1:])
 		}
 	}
-	fnVal, err := ev.eval(head)
-	if err != nil {
-		return Value{}, wrapIn("call", err)
+	var fn *Func
+	if p := ev.leafRef(head); p != nil && p.Kind == KFunc {
+		ev.steps++ // the head's step, as eval takes it
+		fn = p.Fn
+	} else {
+		fnVal, err := ev.eval(head)
+		if err != nil {
+			return Value{}, wrapIn("call", err)
+		}
+		if fnVal.Kind != KFunc {
+			return Value{}, fmt.Errorf("attempt to call non-function (got %s)", fnVal.describe())
+		}
+		fn = fnVal.Fn
 	}
-	if fnVal.Kind != KFunc {
-		return Value{}, fmt.Errorf("attempt to call non-function (got %s)", fnVal.describe())
-	}
-	v, callErr := ev.callFuncInstrs(fnVal.Fn, args[1:])
+	v, callErr := ev.callFuncInstrs(fn, args[1:])
 	return v, wrapIn("function call", callErr)
 }
 
@@ -244,6 +278,21 @@ func (ev *evaluator) callFuncInstrs(fn *Func, argInstrs []*Instr) (Value, error)
 	}
 	frame := ev.takeFrame(len(fn.Params), fn.Frame)
 	for i, in := range argInstrs {
+		if p := ev.leafRef(in); p != nil {
+			ev.steps++
+			frame.slots[i] = *p
+			continue
+		}
+		if isArith(in) {
+			x, err := ev.num(in)
+			if err != nil {
+				ev.recursion--
+				ev.dropFrame(frame, ev.escapes)
+				return Value{}, wrapf(err, "in call arguments: argument %d", i)
+			}
+			frame.slots[i] = VNum(x)
+			continue
+		}
 		val, err := ev.eval(in)
 		if err != nil {
 			ev.recursion--
@@ -289,6 +338,7 @@ func (ev *evaluator) callFunc(ctx context.Context, fn *Func, args []Value) (Valu
 // released here, as runFunc releases it.
 func (ev *evaluator) callBuiltinValue(fn *Func, args []Value) (Value, error) {
 	v, err := fn.builtin(ev.ctx, ev, args)
+	ev.hostReturned()
 	ev.recursion--
 	if err != nil {
 		return Value{}, wrapf(err, "in builtin %q", fn.name)
@@ -304,7 +354,15 @@ func (ev *evaluator) runFunc(fn *Func, frame *Frame) (Value, error) {
 	oldFrame := ev.frame
 	ev.frame = frame
 
-	result, err := ev.evalBody(fn.Body)
+	var result Value
+	var err error
+	if ev.watched && fn.src != nil {
+		result, err = fn.src.body().run(ev)
+	} else if len(fn.Body) == 1 {
+		result, err = ev.eval(fn.Body[0])
+	} else {
+		result, err = ev.evalBody(fn.Body)
+	}
 
 	ev.frame = oldFrame
 	ev.recursion--
@@ -325,11 +383,7 @@ func (ev *evaluator) runFunc(fn *Func, frame *Frame) (Value, error) {
 // bool. (and) with no arguments is #t.
 func (ev *evaluator) evalAnd(args []*Instr) (Value, error) {
 	for _, in := range args {
-		v, err := ev.eval(in)
-		if err != nil {
-			return Value{}, err
-		}
-		b, err := v.AsBool()
+		b, err := ev.test(in)
 		if err != nil {
 			return Value{}, err
 		}
@@ -343,11 +397,7 @@ func (ev *evaluator) evalAnd(args []*Instr) (Value, error) {
 // evalOr mirrors evalAnd: the first true stops evaluation. (or) is #f.
 func (ev *evaluator) evalOr(args []*Instr) (Value, error) {
 	for _, in := range args {
-		v, err := ev.eval(in)
-		if err != nil {
-			return Value{}, err
-		}
-		b, err := v.AsBool()
+		b, err := ev.test(in)
 		if err != nil {
 			return Value{}, err
 		}
@@ -369,11 +419,7 @@ func (ev *evaluator) evalCond(clauses []Clause) (Value, error) {
 		if c.Else {
 			return ev.evalBody(c.Body)
 		}
-		test, err := ev.eval(c.Test)
-		if err != nil {
-			return Value{}, err
-		}
-		match, err := test.AsBool()
+		match, err := ev.test(c.Test)
 		if err != nil {
 			return Value{}, err
 		}
@@ -388,21 +434,22 @@ func (ev *evaluator) evalIf(args []*Instr) (Value, error) {
 	if len(args) < 2 || len(args) > 3 {
 		return Value{}, fmt.Errorf("if expects 2 or 3 arguments (condition then [else])")
 	}
-	cond, err := ev.eval(args[0])
+	condVal, err := ev.test(args[0])
 	if err != nil {
 		return Value{}, err
 	}
-	condVal, err := cond.AsBool()
-	if err != nil {
-		return Value{}, err
+	branch := args[1]
+	if !condVal {
+		if len(args) == 2 {
+			return VList([]Value{}), nil
+		}
+		branch = args[2]
 	}
-	if condVal {
-		return ev.eval(args[1])
+	if p := ev.leafRef(branch); p != nil {
+		ev.steps++
+		return *p, nil
 	}
-	if len(args) == 2 {
-		return VList([]Value{}), nil
-	}
-	return ev.eval(args[2])
+	return ev.eval(branch)
 }
 
 func (ev *evaluator) evalDo(args []*Instr) (Value, error) {
@@ -433,6 +480,11 @@ func (ev *evaluator) evalLet(in *Instr) (Value, error) {
 	oldFrame := ev.frame
 	ev.frame = frame
 	for i := range n {
+		if p := ev.leafRef(in.Args[i]); p != nil {
+			ev.steps++
+			frame.slots[i] = *p
+			continue
+		}
 		val, err := ev.eval(in.Args[i])
 		if err != nil {
 			ev.frame = oldFrame
@@ -506,7 +558,7 @@ func (ev *evaluator) evalFn(in *Instr) (Value, error) {
 	if len(in.Args) == 0 {
 		return Value{}, fmt.Errorf("fn expects parameters and body")
 	}
-	fn := &Func{Params: in.Names, Body: in.Args, Frame: ev.frame}
+	fn := &Func{Params: in.Names, Body: in.Args, Frame: ev.frame, src: in}
 	ev.escapes++ // it holds ev.frame and every frame above it
 	return VFunc(fn), nil
 }
@@ -558,7 +610,84 @@ func (ev *evaluator) evalSignal(args []*Instr, form string) (Value, error) {
 	return Value{}, &returnSignal{Value: val}
 }
 
+// watchAfter is how many steps a run takes before tick reads the halted
+// flag instead of the clock and the context: arming the flag costs more than
+// a short script, a configuration, takes in all.
+const watchAfter = 256
+
+// watchFrom makes tick change to the halted flag once the run is
+// watchAfter steps in; parent is the context the run was given, to tell
+// its cancellation from the time limit. The run calls unwatch when it ends.
+func (ev *evaluator) watchFrom(parent context.Context) {
+	ev.parent, ev.watchAt = parent, watchAfter
+}
+
+// watch makes tick read halted alone, set as soon as the run's context
+// ends: the run made that context with its time limit as the deadline.
+func (ev *evaluator) watch() {
+	ev.watched = true
+	end := int64(math.MaxInt)
+	if ev.cfg.StepLimit > 0 {
+		end = int64(ev.cfg.StepLimit)
+	}
+	ev.stepEnd.Store(end)
+	ev.unwatch = context.AfterFunc(ev.ctx, ev.halt)
+	ev.hostReturned() // a context ended already calls the func a moment later
+}
+
+// poll is checkContext for a standard builtin's loop: once the run
+// watches, tick's check and error, so the time limit reads as itself and
+// not as the deadline of the context the run made for it.
+func (ev *evaluator) poll(ctx context.Context) error {
+	if ev == nil || !ev.watched {
+		return checkContext(ctx)
+	}
+	if ev.halted.Load() {
+		return ev.stopped()
+	}
+	return nil
+}
+
+func (ev *evaluator) halt() {
+	ev.halted.Store(true)
+	ev.stepEnd.Store(math.MinInt64) // below any count, even one gone round on 32 bits
+}
+
+func (ev *evaluator) stopWatching() {
+	if ev.unwatch != nil {
+		ev.unwatch()
+	}
+}
+
+// hostReturned sees at once a context that a host builtin ended, or that
+// ended before the run: AfterFunc sets the flag from another goroutine, a
+// moment later.
+func (ev *evaluator) hostReturned() {
+	if !ev.watched {
+		return
+	}
+	select {
+	case <-ev.ctx.Done():
+		ev.halt()
+	default:
+	}
+}
+
 func (ev *evaluator) tick() error {
+	if ev.watched && !ev.halted.Load() {
+		return nil // inlined: the check of almost every step
+	}
+	return ev.tickSlow()
+}
+
+func (ev *evaluator) tickSlow() error {
+	if ev.watched {
+		return ev.stopped()
+	}
+	if ev.watchAt > 0 && ev.steps >= ev.watchAt {
+		ev.watch()
+		return ev.tick()
+	}
 	if ev.cfg.Timeout > 0 {
 		if time.Since(ev.startedAt) > ev.cfg.Timeout {
 			return fmt.Errorf("execution timeout")
@@ -570,4 +699,14 @@ func (ev *evaluator) tick() error {
 	default:
 	}
 	return nil
+}
+
+// stopped is the error for a watched run whose context ended: the time
+// limit, unless the context the run was given ended first.
+func (ev *evaluator) stopped() error {
+	timedOut := ev.cfg.Timeout > 0 && time.Since(ev.startedAt) > ev.cfg.Timeout
+	if timedOut || (ev.cfg.Timeout > 0 && ev.parent.Err() == nil) {
+		return fmt.Errorf("execution timeout")
+	}
+	return fmt.Errorf("execution cancelled: %w", ev.ctx.Err())
 }

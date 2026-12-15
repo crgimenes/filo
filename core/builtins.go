@@ -116,14 +116,7 @@ func defaultBuiltins() map[string]builtinFunc {
 		if b == 0 {
 			return Value{}, fmt.Errorf("modulo by zero")
 		}
-		// Floored modulo, as in Lua: the result takes the divisor's sign, so
-		// (% -1 2) is 1. Go's math.Mod truncates instead (sign of the
-		// dividend); adjust when the signs disagree.
-		r := math.Mod(a, b)
-		if r != 0 && (r < 0) != (b < 0) {
-			r += b
-		}
-		return VNum(r), nil
+		return VNum(flooredMod(a, b)), nil
 	}
 
 	bi["pow"] = func(ctx context.Context, _ *evaluator, args []Value) (Value, error) {
@@ -466,7 +459,7 @@ func defaultBuiltins() map[string]builtinFunc {
 		result := make([]Value, len(list))
 		var arg [1]Value // callFunc copies it: one buffer for every call
 		for i, el := range list {
-			err := checkContext(ctx)
+			err := ev.poll(ctx)
 			if err != nil {
 				return Value{}, err
 			}
@@ -496,7 +489,7 @@ func defaultBuiltins() map[string]builtinFunc {
 		current := acc
 		var pair [2]Value // callFunc copies it: one buffer for every call
 		for _, el := range list {
-			err := checkContext(ctx)
+			err := ev.poll(ctx)
 			if err != nil {
 				return Value{}, err
 			}
@@ -525,7 +518,7 @@ func defaultBuiltins() map[string]builtinFunc {
 		result := make([]Value, 0, len(list))
 		var arg [1]Value // callFunc copies it: one buffer for every call
 		for _, el := range list {
-			err := checkContext(ctx)
+			err := ev.poll(ctx)
 			if err != nil {
 				return Value{}, err
 			}
@@ -560,7 +553,7 @@ func defaultBuiltins() map[string]builtinFunc {
 		return VList(result), nil
 	}
 
-	bi["range"] = func(ctx context.Context, _ *evaluator, args []Value) (Value, error) {
+	bi["range"] = func(ctx context.Context, ev *evaluator, args []Value) (Value, error) {
 		// (range end) yields 0..end-1; (range start end) yields start..end-1.
 		// Empty when the range is non-increasing, as in a for loop that never runs.
 		if len(args) != 1 && len(args) != 2 {
@@ -599,9 +592,11 @@ func defaultBuiltins() map[string]builtinFunc {
 		}
 		result := make([]Value, 0, hi-lo)
 		for i := lo; i < hi; i++ {
-			err := checkContext(ctx)
-			if err != nil {
-				return Value{}, err
+			if (i-lo)%1024 == 0 { // range has no effect to stop early: a check per item cost a tenth of a loop
+				err := ev.poll(ctx)
+				if err != nil {
+					return Value{}, err
+				}
 			}
 			result = append(result, VNum(float64(i)))
 		}

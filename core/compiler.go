@@ -45,6 +45,7 @@ type compiler struct {
 	symbols  *SymbolTable
 	source   *sourceMap              // nil for a tree with no source
 	value    func(name string) *Func // a builtin as a value; nil: one per use
+	std      bool                    // builtins is an engine's: its standard names are the standard builtins
 	pos      int32                   // the position in effect: 1 + offset of the node being lowered
 	failedAt int32                   // where the first lowering error was, the node it was about
 }
@@ -56,18 +57,19 @@ type compiler struct {
 // form's own error when it is evaluated, never earlier; only the four shape
 // errors named in the spec are reported here.
 func Compile(node Node, builtins map[string]builtinFunc, symbols *SymbolTable) (Node, error) {
-	return compileSource(node, builtins, symbols, nil, nil)
+	return compileSource(node, builtins, symbols, nil, nil, false)
 }
 
 // compileSource is Compile marking each instruction with where its node
 // starts in source, for an error to say where it happened.
-func compileSource(node Node, builtins map[string]builtinFunc, symbols *SymbolTable, source *sourceMap, value func(string) *Func) (Node, error) {
+func compileSource(node Node, builtins map[string]builtinFunc, symbols *SymbolTable, source *sourceMap, value func(string) *Func, std bool) (Node, error) {
 	c := &compiler{
 		scope:    newScope(nil),
 		builtins: builtins,
 		symbols:  symbols,
 		source:   source,
 		value:    value,
+		std:      std,
 	}
 	in, err := c.lower(node)
 	if err != nil && source != nil && c.failedAt > 0 {
@@ -196,7 +198,12 @@ func (c *compiler) list(list *List) (*Instr, error) {
 		return nil, err
 	}
 	if elems[0].Op == OpBuiltin {
-		return &Instr{Op: OpCallB, Name: elems[0].Name, Fn: c.builtins[elems[0].Name], Args: elems[1:]}, nil
+		name := elems[0].Name
+		in := &Instr{Op: OpCallB, Name: name, Fn: c.builtins[name], Args: elems[1:]}
+		if c.std {
+			in.fast = fastOps[name]
+		}
+		return in, nil
 	}
 	return &Instr{Op: OpCall, Args: elems}, nil
 }
